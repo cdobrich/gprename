@@ -23,6 +23,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+from theme import (
+    breeze_dark_css, dark_css, effective_theme, normalize_theme,
+)
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -40,7 +44,7 @@ MAX_NAME_BYTES_FOR_TWO_PHASE_RENAME = 252
 # allocated its initial size. They are intentionally kept together here so
 # the startup layout can be tuned without searching through the UI builder.
 INITIAL_TREE_WIDTH_PERCENT = 25
-INITIAL_OPERATION_HEIGHT_PERCENT = 35
+INITIAL_OPERATION_HEIGHT_PERCENT = 18
 
 
 def _install_paths() -> tuple[Path, Path]:
@@ -146,6 +150,8 @@ class AppState:
             "show_hidden_files": False,
             "remember_last_directory": False,
             "remember_last_directory_path": "",
+            "color_theme": "system",
+            "rename_mode": "files",
         }
         self.load_settings()
 
@@ -293,6 +299,21 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         action("show-path", self._action_show_path, self.show_path)
         action("fullscreen", self._action_fullscreen, self.state.settings["fullscreen"])
         action("security", self._action_security, not self.security)
+        rename_mode = self.state.settings.get("rename_mode", "files")
+        if rename_mode not in ("files", "directories"):
+            rename_mode = "files"
+            self.state.settings["rename_mode"] = rename_mode
+        mode_action = Gio.SimpleAction.new_stateful(
+            "rename-mode", GLib.VariantType.new("s"), GLib.Variant("s", rename_mode)
+        )
+        mode_action.connect("change-state", self._action_rename_mode)
+        self.add_action(mode_action)
+        theme_action = Gio.SimpleAction.new_stateful(
+            "color-theme", GLib.VariantType.new("s"),
+            GLib.Variant("s", normalize_theme(self.state.settings["color_theme"])),
+        )
+        theme_action.connect("change-state", self._action_color_theme)
+        self.add_action(theme_action)
         action("filter", lambda *_: self._show_filter())
         action("view-log", lambda *_: self._show_log())
         action("help", lambda *_: self._show_help())
@@ -443,13 +464,66 @@ class GPRenameWindow(Gtk.ApplicationWindow):
             min-height: 1px;
         }
         """
-        provider = Gtk.CssProvider()
-        provider.load_from_data(css)
+        self.css_provider = Gtk.CssProvider()
+        self._base_theme_css = css
+        self._apply_color_theme()
         display = self.get_display()
         if display is not None:
             Gtk.StyleContext.add_provider_for_display(
-                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                display, self.css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            try:
+                settings.connect("notify::gtk-theme-name", self._on_system_theme_changed)
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                if settings.find_property("gtk-application-prefer-dark-theme") is not None:
+                    settings.connect(
+                        "notify::gtk-application-prefer-dark-theme",
+                        self._on_system_theme_changed,
+                    )
+            except (TypeError, RuntimeError):
+                pass
+
+    def _on_system_theme_changed(self, *_args) -> None:
+        if normalize_theme(self.state.settings.get("color_theme", "system")) == "system":
+            self._apply_color_theme()
+
+    def _system_prefers_dark(self) -> tuple[Optional[bool], str]:
+        settings = Gtk.Settings.get_default()
+        if settings is None:
+            return None, ""
+        theme_name = ""
+        try:
+            theme_name = settings.get_property("gtk-theme-name") or ""
+        except (TypeError, AttributeError):
+            pass
+        # GTK installations expose this legacy preference on many desktops.
+        # Probe the property rather than assuming a particular GTK minor version.
+        prefer_dark = None
+        try:
+            if settings.find_property("gtk-application-prefer-dark-theme") is not None:
+                prefer_dark = bool(settings.get_property("gtk-application-prefer-dark-theme"))
+        except (TypeError, AttributeError):
+            pass
+        return prefer_dark, theme_name
+
+    def _apply_color_theme(self) -> None:
+        requested = normalize_theme(self.state.settings.get("color_theme", "system"))
+        prefer_dark, theme_name = self._system_prefers_dark()
+        effective = effective_theme(requested, prefer_dark, theme_name)
+        css = self._base_theme_css
+        if effective == "slate-blue":
+            css += "\n" + dark_css()
+        elif effective == "breeze-dark":
+            css += "\n" + breeze_dark_css()
+        self.css_provider.load_from_data(css)
+        self.remove_css_class("gprename-dark")
+        self.remove_css_class("gprename-light")
+        self.add_css_class("gprename-dark" if effective in ("slate-blue", "breeze-dark") else "gprename-light")
+        self.effective_color_theme = effective
 
     def _apply_initial_pane_positions(self) -> bool:
         """Apply responsive startup pane positions once the panes are allocated."""
@@ -524,9 +598,22 @@ class GPRenameWindow(Gtk.ApplicationWindow):
 
         self.file_dir_stack = Gtk.Stack()
         self.file_dir_stack.add_titled(self.file_scroller, "files", _("Files"))
-        self.file_dir_stack.add_titled(self.dir_scroller, "directories", _("Directories"))
+        self.file_dir_stack.add_titled(self.dir_scroller, "directories", _("Folders"))
         self.file_dir_stack.connect("notify::visible-child-name", self._selection_changed)
-        upper.set_end_child(self.file_dir_stack)
+        self.file_dir_stack.set_visible_child_name(
+            self.state.settings.get("rename_mode", "files")
+            if self.state.settings.get("rename_mode", "files") in ("files", "directories")
+            else "files"
+        )
+        preview_area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.rename_mode_switcher = Gtk.StackSwitcher()
+        self.rename_mode_switcher.set_stack(self.file_dir_stack)
+        self.rename_mode_switcher.set_halign(Gtk.Align.START)
+        self.rename_mode_switcher.set_margin_start(6)
+        self.rename_mode_switcher.set_margin_top(4)
+        preview_area.append(self.rename_mode_switcher)
+        preview_area.append(self.file_dir_stack)
+        upper.set_end_child(preview_area)
 
         self.main_paned = main_paned
         self.hpaned = upper
@@ -594,6 +681,27 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         ]:
             item = Gio.MenuItem.new(label, f"win.{action}")
             options.append_item(item)
+        rename_menu = Gio.Menu()
+        for label, value in [
+            (_("Files"), "files"),
+            (_("Folders"), "directories"),
+        ]:
+            item = Gio.MenuItem.new(label, None)
+            item.set_action_and_target_value("win.rename-mode", GLib.Variant("s", value))
+            rename_menu.append_item(item)
+        options.append_submenu(_("Rename target"), rename_menu)
+
+        theme_menu = Gio.Menu()
+        for label, value in [
+            (_("Slate Blue"), "slate-blue"),
+            (_("Dark"), "breeze-dark"),
+            (_("Light"), "light"),
+            (_("System Match"), "system"),
+        ]:
+            item = Gio.MenuItem.new(label, None)
+            item.set_action_and_target_value("win.color-theme", GLib.Variant("s", value))
+            theme_menu.append_item(item)
+        options.append_submenu(_("Application color theme"), theme_menu)
         options.append(_("Filter..."), "win.filter")
         options.append(_("View log..."), "win.view-log")
         root.append_submenu(_("_Options"), options)
@@ -968,7 +1076,17 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self._load_directory(self.current_path)
 
     def _selection_changed(self, *_args) -> None:
+        if self._building_ui:
+            return
+        # Keep the visible StackSwitcher and the persistent/menu state in sync.
+        mode = self.file_dir_stack.get_visible_child_name()
+        if mode in ("files", "directories"):
+            self.state.settings["rename_mode"] = mode
+            action = self.lookup_action("rename-mode")
+            if action is not None:
+                action.set_state(GLib.Variant("s", mode))
         self._update_status()
+        self._update_preview_buttons()
         self._maybe_preview()
 
     def _maybe_preview(self) -> None:
@@ -1041,6 +1159,21 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         action = self.lookup_action(name)
         if action:
             action.set_state(GLib.Variant("b", active))
+
+    def _action_rename_mode(self, action: Gio.SimpleAction, value: GLib.Variant) -> None:
+        mode = value.get_string()
+        if mode not in ("files", "directories"):
+            mode = "files"
+        self.state.settings["rename_mode"] = mode
+        action.set_state(GLib.Variant("s", mode))
+        self.file_dir_stack.set_visible_child_name(mode)
+        self._selection_changed()
+
+    def _action_color_theme(self, action: Gio.SimpleAction, value: GLib.Variant) -> None:
+        requested = normalize_theme(value.get_string())
+        self.state.settings["color_theme"] = requested
+        action.set_state(GLib.Variant("s", requested))
+        self._apply_color_theme()
 
     def _action_trim(self, action: Gio.SimpleAction, _parameter: Optional[GLib.Variant]) -> None:
         self.state.settings["trim_spaces"] = not self.state.settings["trim_spaces"]
