@@ -36,7 +36,7 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 
 
 APP_ID = "org.gprename.GPRename"
-VERSION = "2026.12.01"
+VERSION = "2026.12.02"
 MAX_PREVIEW_ITEMS = 10_000
 MAX_NAME_BYTES_FOR_TWO_PHASE_RENAME = 252
 MAX_UNDO_HISTORY = 100
@@ -46,7 +46,7 @@ MAX_UNDO_HISTORY = 100
 # allocated its initial size. They are intentionally kept together here so
 # the startup layout can be tuned without searching through the UI builder.
 INITIAL_TREE_WIDTH_PERCENT = 25
-INITIAL_OPERATION_HEIGHT_PERCENT = 16
+INITIAL_OPERATION_HEIGHT_PERCENT = 15.5
 
 
 def _install_paths() -> tuple[Path, Path]:
@@ -69,13 +69,30 @@ gettext.textdomain("gprename")
 _ = gettext.gettext
 
 
-def initial_pane_positions(width: int, height: int) -> tuple[int, int]:
+def normalize_operation_height_percent(value: object) -> float:
+    """Keep the operation pane at least its required share of the window."""
+    try:
+        percent = float(value)
+    except (TypeError, ValueError):
+        percent = INITIAL_OPERATION_HEIGHT_PERCENT
+    if not (percent == percent) or percent in (float("inf"), float("-inf")):
+        percent = INITIAL_OPERATION_HEIGHT_PERCENT
+    return min(85.0, max(INITIAL_OPERATION_HEIGHT_PERCENT, percent))
+
+
+def operation_pane_position(height: int, operation_height_percent: object = None) -> int:
+    """Return the divider position while preserving the requested lower-pane share."""
+    percent = normalize_operation_height_percent(
+        INITIAL_OPERATION_HEIGHT_PERCENT if operation_height_percent is None
+        else operation_height_percent
+    )
+    return round(height * (100.0 - percent) / 100.0)
+
+
+def initial_pane_positions(width: int, height: int, operation_height_percent: object = None) -> tuple[int, int]:
     """Return initial horizontal/vertical Gtk.Paned positions in pixels."""
     tree_position = round(width * INITIAL_TREE_WIDTH_PERCENT / 100.0)
-    operation_position = round(
-        height * (100.0 - INITIAL_OPERATION_HEIGHT_PERCENT) / 100.0
-    )
-    return tree_position, operation_position
+    return tree_position, operation_pane_position(height, operation_height_percent)
 
 
 def config_dir() -> Path:
@@ -147,6 +164,10 @@ class AppState:
             "fullscreen": False,
             "width": 900,
             "height": 620,
+            "operation_height_percent": INITIAL_OPERATION_HEIGHT_PERCENT,
+            # Distinguish a deliberately resized pane from ratios accidentally
+            # persisted by older startup-allocation behavior.
+            "operation_height_percent_customized": False,
             "security": False,
             "hpaned_width": 250,
             "show_hidden_files": False,
@@ -167,7 +188,12 @@ class AppState:
         if not SETTINGS_FILE.exists():
             return
         try:
-            for line in SETTINGS_FILE.read_text(encoding="utf-8").splitlines():
+            lines = SETTINGS_FILE.read_text(encoding="utf-8").splitlines()
+            has_operation_height_customization_marker = any(
+                line.partition("=")[0] == "operation_height_percent_customized"
+                for line in lines if "=" in line
+            )
+            for line in lines:
                 if "=" not in line:
                     continue
                 key, value = line.split("=", 1)
@@ -181,16 +207,29 @@ class AppState:
                         self.settings[key] = int(value)
                     except ValueError:
                         pass
+                elif isinstance(old, float):
+                    try:
+                        self.settings[key] = normalize_operation_height_percent(value)
+                    except ValueError:
+                        pass
                 else:
                     self.settings[key] = value
+            if not has_operation_height_customization_marker:
+                # The previous implementation could persist GTK's initial
+                # clamped position as if it were a user preference. Treat
+                # unmarked legacy values as startup artifacts exactly once.
+                self.settings["operation_height_percent"] = INITIAL_OPERATION_HEIGHT_PERCENT
+                self.settings["operation_height_percent_customized"] = False
         except OSError:
             pass
 
-    def save_settings(self, width: int, height: int, hpaned_width: int, path: str) -> None:
+    def save_settings(self, width: int, height: int, hpaned_width: int, path: str,
+                      operation_height_percent: float = INITIAL_OPERATION_HEIGHT_PERCENT) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self.settings["width"] = width
         self.settings["height"] = height
         self.settings["hpaned_width"] = hpaned_width
+        self.settings["operation_height_percent"] = normalize_operation_height_percent(operation_height_percent)
         self.settings["remember_last_directory_path"] = (
             path if self.settings["remember_last_directory"] else ""
         )
@@ -242,12 +281,24 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self._building_ui = True
         self.rename_history: ActionHistory[list[RenameOperation]] = ActionHistory(MAX_UNDO_HISTORY)
         self.last_directory = self.current_path
+        self._adjusting_operation_position = False
+        self._initial_panes_applied = False
+        self._operation_user_interaction = False
+        saved_operation_height = (
+            self.state.settings.get("operation_height_percent", INITIAL_OPERATION_HEIGHT_PERCENT)
+            if self.state.settings.get("operation_height_percent_customized", False)
+            else INITIAL_OPERATION_HEIGHT_PERCENT
+        )
+        self._operation_height_percent = normalize_operation_height_percent(saved_operation_height)
 
         self._build_actions()
+        app.set_accels_for_action("win.quit", ["<Control>q"])
         self._build_ui()
         self._load_directory(self.current_path)
         self._building_ui = False
-        GLib.idle_add(self._apply_initial_pane_positions)
+        # Wait for the window's map event before calculating pixel positions.
+        # A nonzero pre-map allocation is not necessarily the final allocation.
+        self.connect("map", self._on_window_map)
         self._maybe_preview()
 
         if self.state.settings["fullscreen"]:
@@ -527,17 +578,113 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self.add_css_class("gprename-dark" if effective in ("slate-blue", "breeze-dark") else "gprename-light")
         self.effective_color_theme = effective
 
+    def _on_window_map(self, *_args) -> None:
+        """Schedule pane sizing only after GTK has mapped the window."""
+        GLib.idle_add(self._apply_initial_pane_positions)
+
     def _apply_initial_pane_positions(self) -> bool:
-        """Apply responsive startup pane positions once the panes are allocated."""
+        """Apply the startup ratio after the mapped panes have allocations."""
+        if not self.get_mapped():
+            return True
+
         width = self.hpaned.get_width()
         height = self.main_paned.get_height()
         if width <= 0 or height <= 0:
             return True
 
-        tree_position, operation_position = initial_pane_positions(width, height)
+        # Explicitly allow both children to shrink to their minimum requests.
+        # Otherwise a large natural requisition from the operation controls
+        # can clamp the divider far above the requested 15.5% lower-pane size.
+        self.main_paned.set_shrink_start_child(True)
+        self.main_paned.set_shrink_end_child(True)
+
+        tree_position, operation_position = initial_pane_positions(
+            width, height, self._operation_height_percent
+        )
         self.hpaned.set_position(tree_position)
-        self.main_paned.set_position(operation_position)
+        self.operation_area.set_size_request(
+            -1, round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)
+        )
+        self._set_operation_position(operation_position)
+        self._last_operation_paned_height = height
+
+        # Give GTK another allocation pass before enabling persistence. This
+        # prevents its initial position correction from becoming a saved user
+        # preference.
+        GLib.idle_add(self._finish_initial_pane_positions)
         return False
+
+    def _finish_initial_pane_positions(self) -> bool:
+        """Reassert the requested ratio after GTK's first mapped allocation."""
+        height = self.main_paned.get_height()
+        width = self.hpaned.get_width()
+        if height <= 0 or width <= 0:
+            return True
+
+        tree_position, operation_position = initial_pane_positions(
+            width, height, self._operation_height_percent
+        )
+        self.hpaned.set_position(tree_position)
+        self.operation_area.set_size_request(
+            -1, round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)
+        )
+        self._set_operation_position(operation_position)
+        self._last_operation_paned_height = height
+        self._initial_panes_applied = True
+        return False
+
+    def _on_operation_pane_pointer_pressed(
+        self, gesture: Gtk.GestureClick, _n_press: int, _x: float, y: float
+    ) -> None:
+        """Recognize pointer interaction with the Paned divider itself."""
+        position = self.main_paned.get_position()
+        self._operation_user_interaction = abs(y - position) <= 12
+
+    def _on_operation_pane_pointer_released(self, *_args) -> None:
+        self._operation_user_interaction = False
+
+    def _set_operation_position(self, position: int) -> None:
+        self._adjusting_operation_position = True
+        try:
+            self.main_paned.set_position(position)
+        finally:
+            self._adjusting_operation_position = False
+
+    def _on_operation_pane_position_changed(self, *_args) -> None:
+        if (
+            not self._initial_panes_applied
+            or self._adjusting_operation_position
+            or not self._operation_user_interaction
+        ):
+            return
+        height = self.main_paned.get_height()
+        if height <= 0:
+            return
+        position = self.main_paned.get_position()
+        actual_percent = (height - position) * 100.0 / height
+        minimum = INITIAL_OPERATION_HEIGHT_PERCENT
+        if actual_percent < minimum:
+            self._operation_height_percent = minimum
+            self._set_operation_position(operation_pane_position(height, minimum))
+        else:
+            self._operation_height_percent = normalize_operation_height_percent(actual_percent)
+        self.state.settings["operation_height_percent"] = self._operation_height_percent
+        self.state.settings["operation_height_percent_customized"] = True
+
+    def _on_operation_pane_height_changed(self, *_args) -> None:
+        if not self._initial_panes_applied:
+            return
+        height = self.main_paned.get_height()
+        if height <= 0 or height == getattr(self, "_last_operation_paned_height", 0):
+            return
+        self._last_operation_paned_height = height
+        if hasattr(self, "operation_area"):
+            self.operation_area.set_size_request(
+                -1, round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)
+            )
+        self._set_operation_position(
+            operation_pane_position(height, self._operation_height_percent)
+        )
 
     def _build_ui(self) -> None:
         self.add_css_class("gprename-window")
@@ -561,7 +708,6 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self.dir_root.append(Item("/", "/"))
         tree_model = Gtk.TreeListModel.new(self.dir_root, False, False, directory_children)
         tree_selection = Gtk.SingleSelection.new(tree_model)
-        tree_selection.connect("selection-changed", self._tree_selection_changed)
 
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self._tree_setup)
@@ -577,12 +723,9 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         upper.set_start_child(tree_scroll)
         self.tree_selection = tree_selection
         self.tree_model = tree_model
-        root_row = self.tree_model.get_item(0)
-        if root_row is not None:
-            root_row.set_expanded(True)
-        self._expand_tree_to_path(self.current_path)
-
-        # File/directory list.
+        # File/directory list. Build both stores before connecting the tree
+        # selection callback: expanding/selecting tree rows can emit
+        # selection-changed immediately during construction.
         self.file_store = Gio.ListStore.new(PreviewItem)
         self.dir_store = Gio.ListStore.new(PreviewItem)
         self.file_selection = Gtk.MultiSelection.new(self.file_store)
@@ -621,6 +764,7 @@ class GPRenameWindow(Gtk.ApplicationWindow):
 
         self.main_paned = main_paned
         self.hpaned = upper
+        self._last_operation_paned_height = 0
 
         # Operation controls.
         lower = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -630,6 +774,14 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         lower.set_margin_start(6)
         lower.set_margin_end(6)
         main_paned.set_end_child(lower)
+        self.operation_area = lower
+        self.main_paned.connect("notify::height", self._on_operation_pane_height_changed)
+        divider_gesture = Gtk.GestureClick.new()
+        divider_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        divider_gesture.connect("pressed", self._on_operation_pane_pointer_pressed)
+        divider_gesture.connect("released", self._on_operation_pane_pointer_released)
+        self.main_paned.add_controller(divider_gesture)
+        self.main_paned.connect("notify::position", self._on_operation_pane_position_changed)
 
         self.status_label = Gtk.Label(xalign=0)
         lower.append(self.status_label)
@@ -673,6 +825,16 @@ class GPRenameWindow(Gtk.ApplicationWindow):
 
         self._update_history_buttons()
         self._update_preview_buttons()
+
+        # Tree selection can synchronously trigger _load_directory(), which
+        # updates the status label and consults the visible rename-mode stack.
+        # Defer connecting/initial selection until every dependent widget and
+        # both backing stores are ready.
+        tree_selection.connect("selection-changed", self._tree_selection_changed)
+        root_row = self.tree_model.get_item(0)
+        if root_row is not None:
+            root_row.set_expanded(True)
+        self._expand_tree_to_path(self.current_path)
 
     def _build_menu_bar(self) -> Gtk.Widget:
         menubar = Gtk.PopoverMenuBar.new_from_model(self._menu_model())
@@ -1658,30 +1820,32 @@ class GPRenameWindow(Gtk.ApplicationWindow):
 
     def _show_help(self) -> None:
         text = _(
-            "Tips\n\n"
             "Options\n"
-            "- Trim spaces: Automatically trim repeated spaces and remove spaces at the beginning or end.\n\n"
-            "- Zero auto-fill: In Numerical mode, 1 becomes 01 when the sequence requires two digits, "
-            "001 when it requires three, and so on.\n\n"
-            "- Automatic preview: This is disabled automatically for directories with 10,000 or more "
-            "files or directories.\n\n"
-            "- Disable security check: permits destinations that already exist. Use with care.\n\n"
+            "- Trim spaces: Automatically trim double spaces to only one and remove spaces at the beginning or end of the names.\n\n"
+            "- Zero auto-fill: For the Numerical section, 1 will be named 01 if you go up to 99 and 001 if you go up to 999 and so on.\n\n"
+            "- Automatic preview: This option will be turned off automatically if there's more than 10,000 files or directories listed.\n\n"
+            "- Disable security check: If used, this can delete files after renaming, only use this when you rename case on a VFAT (Windows) partition.\n\n"
             "Insert / Delete\n"
-            "- Negative positions count from the end.\n\n"
+            "- To specify the end, use a negative number or a high number.\n\n"
             "Replace / Remove\n"
-            "- Regular-expression replacements support :1, :2, ... capture-group references."
+            "- Backreferences with Regular expression are :1, :2, ..."
         )
-        self._show_text_window(_("Tips"), text, 540, 460)
+        self._show_text_window(_("Contents"), text, 900, 680)
 
     def _show_about(self) -> None:
         text = (
             f"GPRename {VERSION}\n\n"
             "A complete batch renamer for files and directories.\n\n"
-            "This release is a modern GTK 4 rewrite of the original GPRename "
-            "application. It no longer uses Perl, Gtk3.pm, or the GTK 3 Perl bindings.\n\n"
+            "Python / GTK 4 rewrite\n"
+            "GitHub repository Home Page: https://github.com/cdobrich/gprename\n\n"
+            "Original Perl version\n"
+            "GPRename\n\n"
+            "A complete batch renamer for files and directories.\n\n"
+            "Mailing list - gprename-users@lists.sourceforge.net\n"
+            "Home Page - https://gprename.sourceforge.net\n\n"
             "GPRename is free software under the GNU GPL v3 or later."
         )
-        self._show_text_window(_("About"), text, 520, 360)
+        self._show_text_window(_("About"), text, 800, 580)
 
     def _show_text_window(self, title: str, text: str, width: int, height: int) -> None:
         dialog = Gtk.Window(transient_for=self, modal=True, title=title)
@@ -1691,8 +1855,12 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         view.set_wrap_mode(Gtk.WrapMode.WORD)
         view.get_buffer().set_text(text)
         scroll = Gtk.ScrolledWindow()
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
         scroll.set_child(view)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_hexpand(True)
+        box.set_vexpand(True)
         box.set_margin_top(8); box.set_margin_bottom(8)
         box.set_margin_start(8); box.set_margin_end(8)
         box.append(scroll)
@@ -1726,7 +1894,10 @@ class GPRenameWindow(Gtk.ApplicationWindow):
     def _on_close(self, *_args) -> bool:
         width = self.get_width()
         height = self.get_height()
-        self.state.save_settings(width, height, self.hpaned.get_position(), self.current_path)
+        self.state.save_settings(
+            width, height, self.hpaned.get_position(), self.current_path,
+            self._operation_height_percent,
+        )
         return False
 
 

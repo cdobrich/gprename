@@ -33,3 +33,33 @@ def test_undo_redo_buttons_follow_history_cursor():
     source = SOURCE.read_text(encoding="utf-8")
     assert 'self.undo_button.set_sensitive(self.rename_history.can_undo)' in source
     assert 'self.redo_button.set_sensitive(self.rename_history.can_redo)' in source
+
+
+def test_quit_action_has_control_q_accelerator():
+    source = SOURCE.read_text(encoding="utf-8")
+    assert 'app.set_accels_for_action("win.quit", ["<Control>q"])' in source
+
+
+def test_contents_help_uses_requested_options_and_guidance():
+    source = SOURCE.read_text(encoding="utf-8")
+    for phrase in (
+        "Automatically trim double spaces to only one",
+        "For the Numerical section",
+        "more than 10,000 files or directories listed",
+        "VFAT (Windows) partition",
+        "a negative number or a high number",
+        "Backreferences with Regular expression are :1, :2, ...",
+    ):
+        assert phrase in source
+    assert 'self._show_text_window(_("Contents")' in source
+
+
+def test_about_identifies_python_repository_and_original_perl_version():
+    source = SOURCE.read_text(encoding="utf-8")
+    for phrase in (
+        "https://github.com/cdobrich/gprename",
+        "Original Perl version",
+        "gprename-users@lists.sourceforge.net",
+        "https://gprename.sourceforge.net",
+    ):
+        assert phrase in source
