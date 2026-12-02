@@ -116,6 +116,12 @@ To run GPRename in another language, you need to open the application like so: `
 
 The complete list of available languages is in the locale directory.
 
+# Testing / Unit Tests
+
+Run the following:
+
+    python -m pytest tests/
+
 ## Source Preservation
 
 The original project's translation `.po` files, license, icon, and historical documentation can be retained alongside this source tree. The GTK 4 rewrite uses gettext where a compiled `gprename` catalog is available and otherwise falls back cleanly to English.

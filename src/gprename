@@ -26,6 +26,7 @@ from typing import Callable, Optional
 from theme import (
     breeze_dark_css, dark_css, effective_theme, normalize_theme,
 )
+from history import ActionHistory
 
 import gi
 
@@ -35,16 +36,17 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 
 
 APP_ID = "org.gprename.GPRename"
-VERSION = "2026.08"
+VERSION = "2026.12.01"
 MAX_PREVIEW_ITEMS = 10_000
 MAX_NAME_BYTES_FOR_TWO_PHASE_RENAME = 252
+MAX_UNDO_HISTORY = 100
 
 # Initial proportions for the three primary panes. Gtk.Paned positions are
 # pixel values, so these percentages are converted after the window has been
 # allocated its initial size. They are intentionally kept together here so
 # the startup layout can be tuned without searching through the UI builder.
 INITIAL_TREE_WIDTH_PERCENT = 25
-INITIAL_OPERATION_HEIGHT_PERCENT = 18
+INITIAL_OPERATION_HEIGHT_PERCENT = 16
 
 
 def _install_paths() -> tuple[Path, Path]:
@@ -238,7 +240,7 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self.preview_names: list[str] = []
         self.preview_new_names: list[str] = []
         self._building_ui = True
-        self.undo_operations: list[RenameOperation] = []
+        self.rename_history: ActionHistory[list[RenameOperation]] = ActionHistory(MAX_UNDO_HISTORY)
         self.last_directory = self.current_path
 
         self._build_actions()
@@ -585,6 +587,8 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self.dir_store = Gio.ListStore.new(PreviewItem)
         self.file_selection = Gtk.MultiSelection.new(self.file_store)
         self.dir_selection = Gtk.MultiSelection.new(self.dir_store)
+        self.file_selection.connect("selection-changed", self._on_item_selection_changed)
+        self.dir_selection.connect("selection-changed", self._on_item_selection_changed)
 
         self.file_list = self._make_preview_list(self.file_selection)
         self.dir_list = self._make_preview_list(self.dir_selection)
@@ -630,12 +634,21 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         self.status_label = Gtk.Label(xalign=0)
         lower.append(self.status_label)
 
-        self.operations = self._build_operations()
-        lower.append(self.operations)
+        control_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        control_row.set_hexpand(True)
+        lower.append(control_row)
 
-        button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.operations = self._build_operations()
+        self.operations.set_hexpand(True)
+        control_row.append(self.operations)
+
+        # Keep the five frequently used commands together in a compact
+        # vertical strip, leaving the operation controls the remaining width.
+        button_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         button_box.set_halign(Gtk.Align.END)
-        lower.append(button_box)
+        button_box.set_valign(Gtk.Align.CENTER)
+        button_box.set_size_request(104, -1)
+        control_row.append(button_box)
 
         self.preview_button = Gtk.Button(label=_("Preview"))
         self.preview_button.connect("clicked", lambda *_: self.preview())
@@ -647,14 +660,18 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         button_box.append(self.apply_button)
 
         self.undo_button = Gtk.Button(label=_("Undo"))
-        self.undo_button.set_sensitive(False)
         self.undo_button.connect("clicked", lambda *_: self.undo())
         button_box.append(self.undo_button)
 
-        refresh = Gtk.Button(label=_("Refresh"))
-        refresh.connect("clicked", lambda *_: self.refresh())
-        button_box.append(refresh)
+        self.redo_button = Gtk.Button(label=_("Redo"))
+        self.redo_button.connect("clicked", lambda *_: self.redo())
+        button_box.append(self.redo_button)
 
+        self.refresh_button = Gtk.Button(label=_("Refresh"))
+        self.refresh_button.connect("clicked", lambda *_: self.refresh())
+        button_box.append(self.refresh_button)
+
+        self._update_history_buttons()
         self._update_preview_buttons()
 
     def _build_menu_bar(self) -> Gtk.Widget:
@@ -1075,6 +1092,15 @@ class GPRenameWindow(Gtk.ApplicationWindow):
 
         self._load_directory(self.current_path)
 
+    def _on_item_selection_changed(self, *_args) -> None:
+        # Gtk.MultiSelection emits this whenever the user changes row
+        # selection. Refresh the count immediately, then recalculate the
+        # preview if automatic preview is enabled.
+        if self._building_ui:
+            return
+        self._update_status()
+        self._maybe_preview()
+
     def _selection_changed(self, *_args) -> None:
         if self._building_ui:
             return
@@ -1239,6 +1265,7 @@ class GPRenameWindow(Gtk.ApplicationWindow):
                 has_change = True
                 break
         self.apply_button.set_sensitive(has_change)
+        self._update_history_buttons()
 
     def _strip(self, value: str) -> str:
         if not self.state.settings["trim_spaces"]:
@@ -1420,8 +1447,8 @@ class GPRenameWindow(Gtk.ApplicationWindow):
 
             self._validate_operations(operations)
             self._perform_operations(operations)
-            self.undo_operations = operations
-            self.undo_button.set_sensitive(True)
+            self.rename_history.push(list(operations))
+            self._update_history_buttons()
             self._write_log(operations)
             self._load_directory(self.current_path)
             self.check_log_size()
@@ -1478,27 +1505,56 @@ class GPRenameWindow(Gtk.ApplicationWindow):
                         pass
             raise
 
+    def _update_history_buttons(self) -> None:
+        if hasattr(self, "undo_button"):
+            self.undo_button.set_sensitive(self.rename_history.can_undo)
+        if hasattr(self, "redo_button"):
+            self.redo_button.set_sensitive(self.rename_history.can_redo)
+
     def undo(self) -> None:
-        if not self.undo_operations:
+        operations = self.rename_history.undo_candidate()
+        if operations is None:
+            self._update_history_buttons()
             return
         try:
-            # Reverse order and stage again so cycles are safe.
+            # Reverse order and stage again so cycles are safe. Move the
+            # history cursor only after the filesystem transaction succeeds.
             reverse = [
                 RenameOperation(op.directory, op.new, op.old)
-                for op in reversed(self.undo_operations)
+                for op in reversed(operations)
             ]
-            # Undo is intentionally strict: never overwrite an unrelated file.
             source_paths = {op.old_path.resolve() for op in reverse}
             for op in reverse:
                 if op.new_path.exists() and op.new_path.resolve() not in source_paths:
-                    raise ValueError(_("Undo would overwrite an existing file.") + f"\n\n{op.new_path}")
+                    raise ValueError(
+                        _("Undo would overwrite an existing file.") + f"\n\n{op.new_path}"
+                    )
             self._perform_operations(reverse)
+            self.rename_history.commit_undo()
             self._write_log(reverse, undo=True)
-            self.undo_operations = []
-            self.undo_button.set_sensitive(False)
             self._load_directory(self.current_path)
         except (OSError, ValueError) as exc:
             self._show_error(_("Undo failed."), str(exc))
+        finally:
+            self._update_history_buttons()
+
+    def redo(self) -> None:
+        operations = self.rename_history.redo_candidate()
+        if operations is None:
+            self._update_history_buttons()
+            return
+        try:
+            # Redo the original batch. The cursor advances only after all
+            # filesystem operations have completed successfully.
+            self._validate_operations(operations)
+            self._perform_operations(operations)
+            self.rename_history.commit_redo()
+            self._write_log(operations)
+            self._load_directory(self.current_path)
+        except (OSError, ValueError) as exc:
+            self._show_error(_("Redo failed."), str(exc))
+        finally:
+            self._update_history_buttons()
 
     def _write_log(self, operations: list[RenameOperation], undo: bool = False) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)

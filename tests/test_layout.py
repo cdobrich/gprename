@@ -33,7 +33,7 @@ def _layout_namespace():
 def test_initial_pane_percentages():
     ns = _layout_namespace()
     assert ns["INITIAL_TREE_WIDTH_PERCENT"] == 25
-    assert ns["INITIAL_OPERATION_HEIGHT_PERCENT"] == 35
+    assert ns["INITIAL_OPERATION_HEIGHT_PERCENT"] == 16
 
 
 def test_initial_pane_positions_are_25_and_65_percent():
