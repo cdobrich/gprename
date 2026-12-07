@@ -23,20 +23,52 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from theme import (
+
+# Source-tree execution finds modules beside this file automatically.  A
+# system installation keeps the executable in PREFIX/bin and its private
+# modules in PREFIX/lib/gprename, so add that application directory without
+# modifying the global Python installation or PYTHONPATH.
+_APP_DIR = Path(__file__).resolve().parent
+_INSTALLED_MODULE_DIR = _APP_DIR.parent / "lib" / "gprename"
+for _module_dir in (_APP_DIR, _INSTALLED_MODULE_DIR):
+    if (_module_dir / "theme.py").is_file():
+        _module_path = str(_module_dir)
+        if _module_path not in sys.path:
+            sys.path.insert(0, _module_path)
+
+from theme import (  # noqa: E402
     breeze_dark_css, dark_css, effective_theme, normalize_theme,
 )
-from history import ActionHistory
+from history import ActionHistory  # noqa: E402
 
-import gi
+try:
+    import gi
+except ImportError as exc:
+    print(
+        "GPRename requires PyGObject and GTK 4. Install system dependencies "
+        "with 'make install-deps' from the source directory.\n"
+        f"Details: {exc}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from exc
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk
+try:
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, GObject, Gtk
+except (ImportError, ValueError) as exc:
+    print(
+        "GPRename requires the GTK 4 introspection runtime (Gtk 4.0 and "
+        "Gdk 4.0). Install system dependencies with 'make install-deps' "
+        "from the source directory.\n"
+        f"Details: {exc}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from exc
 
 
 APP_ID = "org.gprename.GPRename"
-VERSION = "2026.12.02"
+VERSION = "2026.12.07"
 MAX_PREVIEW_ITEMS = 10_000
 MAX_NAME_BYTES_FOR_TWO_PHASE_RENAME = 252
 MAX_UNDO_HISTORY = 100

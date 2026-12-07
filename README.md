@@ -85,30 +85,63 @@ uses a unique temporary file in the destination directory for every selected ite
 By default, destinations that already exist outside the selected rename set
 are rejected. The security option remains available, but it should only be used deliberately.
 
-## Build and Install
+## Build, Dependencies, and Install
+
+GPRename uses the operating system's GTK 4 and PyGObject packages. Install
+those native dependencies first:
+
+    make install-deps
+
+The dependency helper currently recognizes APT (Debian/Ubuntu), DNF
+(Fedora and compatible distributions), Zypper (openSUSE), Pacman (Arch),
+and urpmi (Mandriva-family systems). OpenMandriva is detected separately
+because its RPM package names differ; the helper installs `python-gi`,
+`gtk4.0`, and `lib64gtk-gir4.0` using DNF or urpmi. It requests administrator
+privileges when needed. On distributions with a different package manager,
+install the GTK 4 runtime, PyGObject, and Gtk/Gdk 4.0 introspection data using
+that distribution's package manager.
+
+Then build and install:
 
     make
     sudo make install
 
-The installed executable is:
+`make install` checks that the Python interpreter used for installation can
+load GTK 4 before copying application files. If the check fails, run
+`make install-deps` and retry.
+
+The default installation layout is:
 
     /usr/local/bin/gprename
+    /usr/local/lib/gprename/theme.py
+    /usr/local/lib/gprename/history.py
+
+The executable adds this private module directory to its own import path, so
+it does not depend on the current working directory or a global `PYTHONPATH`.
 
 A different prefix can be selected:
 
     sudo make install PREFIX=/usr
 
-For a source-tree test, after the required modern GTK 4/PyGObject runtime is available:
+For package-building or staged installations, `DESTDIR` is also supported.
+To remove the installed application:
 
-    ./src/gprename
+    sudo make uninstall
 
-The runtime requirements are intentionally limited to the modern GUI stack used by the rewrite:
+For direct source-tree execution, first install dependencies and then run:
+
+    python3 src/gprename
+
+The runtime requirements are:
 
 - Python 3
-- GTK 4
-- PyGObject (`gi.repository.Gtk` version 4.0)
+- GTK 4 (Gtk and Gdk introspection namespaces, version 4.0)
+- PyGObject (`gi` Python package)
 
-No attempt will be made to install or repair the obsolete Perl/Gtk3 dependency chain.
+If GTK 4 is unavailable to the selected Python interpreter, GPRename reports
+the missing runtime and points to `make install-deps` rather than exposing an
+unhandled GTK namespace traceback. No attempt is made to install or repair the
+obsolete Perl/Gtk3 dependency chain.
 
 ## Different Languages
 
