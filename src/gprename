@@ -102,14 +102,14 @@ _ = gettext.gettext
 
 
 def normalize_operation_height_percent(value: object) -> float:
-    """Keep the operation pane at least its required share of the window."""
+    """Normalize a saved user-preferred size; GTK enforces the real minimum."""
     try:
         percent = float(value)
     except (TypeError, ValueError):
         percent = INITIAL_OPERATION_HEIGHT_PERCENT
     if not (percent == percent) or percent in (float("inf"), float("-inf")):
         percent = INITIAL_OPERATION_HEIGHT_PERCENT
-    return min(85.0, max(INITIAL_OPERATION_HEIGHT_PERCENT, percent))
+    return min(85.0, max(0.0, percent))
 
 
 def operation_pane_position(height: int, operation_height_percent: object = None) -> int:
@@ -125,6 +125,40 @@ def initial_pane_positions(width: int, height: int, operation_height_percent: ob
     """Return initial horizontal/vertical Gtk.Paned positions in pixels."""
     tree_position = round(width * INITIAL_TREE_WIDTH_PERCENT / 100.0)
     return tree_position, operation_pane_position(height, operation_height_percent)
+
+
+def operation_area_required_height(minimum_height: object, natural_height: object) -> int:
+    """Return the GTK-measured height needed to keep every operation control visible."""
+    try:
+        minimum = max(0, int(minimum_height))
+    except (TypeError, ValueError):
+        minimum = 0
+    try:
+        natural = max(0, int(natural_height))
+    except (TypeError, ValueError):
+        natural = 0
+    return max(1, minimum, natural)
+
+
+def operation_area_target_height(
+    paned_height: int,
+    required_height: int,
+    preferred_percent: object = None,
+) -> int:
+    """Use measured natural height by default, or preserve a larger user size."""
+    required = operation_area_required_height(required_height, required_height)
+    if preferred_percent is None:
+        return required
+    try:
+        preferred = round(max(0, int(paned_height)) * normalize_operation_height_percent(preferred_percent) / 100.0)
+    except (TypeError, ValueError):
+        preferred = 0
+    return max(required, preferred)
+
+
+def operation_area_pane_position(paned_height: int, target_height: int) -> int:
+    """Convert the desired lower-pane height into a Gtk.Paned divider position."""
+    return max(0, int(paned_height) - max(0, int(target_height)))
 
 
 def config_dir() -> Path:
@@ -614,54 +648,78 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         """Schedule pane sizing only after GTK has mapped the window."""
         GLib.idle_add(self._apply_initial_pane_positions)
 
+    def _measure_operation_area_required_height(self) -> int:
+        """Measure the controls using the current width and active GTK theme/fonts."""
+        width = self.operation_area.get_width()
+        if width <= 0:
+            width = self.main_paned.get_width()
+        if width <= 0:
+            return 0
+        # Clear the previous measured request before re-measuring. Otherwise
+        # GTK includes that old request in the next result and a panel that
+        # once needed more height could never shrink when width increases.
+        if self.operation_area.get_size_request()[1] >= 0:
+            self.operation_area.set_size_request(-1, -1)
+        minimum_height, natural_height, *_baselines = self.operation_area.measure(
+            Gtk.Orientation.VERTICAL, width
+        )
+        return operation_area_required_height(minimum_height, natural_height)
+
+    def _preferred_operation_area_height(self, paned_height: int) -> int:
+        required_height = self._measure_operation_area_required_height()
+        if required_height <= 0:
+            return 0
+        self._operation_area_minimum_height = required_height
+        self.main_paned.set_shrink_start_child(True)
+        self.main_paned.set_shrink_end_child(False)
+        if self.operation_area.get_size_request()[1] != required_height:
+            self.operation_area.set_size_request(-1, required_height)
+        preferred_percent = (
+            self._operation_height_percent
+            if self.state.settings.get("operation_height_percent_customized", False)
+            else None
+        )
+        return operation_area_target_height(
+            paned_height, required_height, preferred_percent
+        )
+
+    def _apply_operation_area_layout(self, *, apply_tree_position: bool = False) -> bool:
+        """Apply the measured minimum and any larger user-preferred height."""
+        height = self.main_paned.get_height()
+        width = self.hpaned.get_width()
+        if height <= 0 or width <= 0:
+            return False
+
+        target_height = self._preferred_operation_area_height(height)
+        if target_height <= 0:
+            return False
+
+        if apply_tree_position:
+            self.hpaned.set_position(
+                round(width * INITIAL_TREE_WIDTH_PERCENT / 100.0)
+            )
+        self._set_operation_position(
+            operation_area_pane_position(height, target_height)
+        )
+        self._last_operation_paned_height = height
+        return True
+
     def _apply_initial_pane_positions(self) -> bool:
-        """Apply the startup ratio after the mapped panes have allocations."""
+        """Size the operation pane from its GTK-measured natural requisition."""
         if not self.get_mapped():
             return True
-
-        width = self.hpaned.get_width()
-        height = self.main_paned.get_height()
-        if width <= 0 or height <= 0:
+        if not self._apply_operation_area_layout(apply_tree_position=True):
             return True
 
-        # Explicitly allow both children to shrink to their minimum requests.
-        # Otherwise a large natural requisition from the operation controls
-        # can clamp the divider far above the requested 15.5% lower-pane size.
-        self.main_paned.set_shrink_start_child(True)
-        self.main_paned.set_shrink_end_child(True)
-
-        tree_position, operation_position = initial_pane_positions(
-            width, height, self._operation_height_percent
-        )
-        self.hpaned.set_position(tree_position)
-        self.operation_area.set_size_request(
-            -1, round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)
-        )
-        self._set_operation_position(operation_position)
-        self._last_operation_paned_height = height
-
-        # Give GTK another allocation pass before enabling persistence. This
-        # prevents its initial position correction from becoming a saved user
-        # preference.
+        # Recheck after GTK has completed the first allocation. This accounts
+        # for style, font and width-dependent measurements settled during map.
         GLib.idle_add(self._finish_initial_pane_positions)
         return False
 
     def _finish_initial_pane_positions(self) -> bool:
-        """Reassert the requested ratio after GTK's first mapped allocation."""
-        height = self.main_paned.get_height()
-        width = self.hpaned.get_width()
-        if height <= 0 or width <= 0:
+        """Re-measure once GTK has completed its initial mapped allocation."""
+        if not self._apply_operation_area_layout(apply_tree_position=True):
             return True
-
-        tree_position, operation_position = initial_pane_positions(
-            width, height, self._operation_height_percent
-        )
-        self.hpaned.set_position(tree_position)
-        self.operation_area.set_size_request(
-            -1, round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)
-        )
-        self._set_operation_position(operation_position)
-        self._last_operation_paned_height = height
         self._initial_panes_applied = True
         return False
 
@@ -693,13 +751,20 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         if height <= 0:
             return
         position = self.main_paned.get_position()
-        actual_percent = (height - position) * 100.0 / height
-        minimum = INITIAL_OPERATION_HEIGHT_PERCENT
-        if actual_percent < minimum:
-            self._operation_height_percent = minimum
-            self._set_operation_position(operation_pane_position(height, minimum))
-        else:
-            self._operation_height_percent = normalize_operation_height_percent(actual_percent)
+        actual_height = max(0, height - position)
+        required_height = self._measure_operation_area_required_height()
+        if required_height <= 0:
+            return
+        self._operation_area_minimum_height = required_height
+        if actual_height < required_height:
+            self.operation_area.set_size_request(-1, required_height)
+            self._set_operation_position(
+                operation_area_pane_position(height, required_height)
+            )
+            actual_height = required_height
+        self._operation_height_percent = normalize_operation_height_percent(
+            actual_height * 100.0 / height
+        )
         self.state.settings["operation_height_percent"] = self._operation_height_percent
         self.state.settings["operation_height_percent_customized"] = True
 
@@ -709,14 +774,20 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         height = self.main_paned.get_height()
         if height <= 0 or height == getattr(self, "_last_operation_paned_height", 0):
             return
-        self._last_operation_paned_height = height
-        if hasattr(self, "operation_area"):
-            self.operation_area.set_size_request(
-                -1, round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)
-            )
-        self._set_operation_position(
-            operation_pane_position(height, self._operation_height_percent)
-        )
+        self._apply_operation_area_layout()
+
+    def _on_operation_pane_width_changed(self, *_args) -> None:
+        if not self._initial_panes_applied or self._operation_user_interaction:
+            return
+        # Width changes can alter wrapped labels and therefore the natural
+        # vertical requisition. Defer until GTK has recomputed child layout.
+        GLib.idle_add(self._refresh_operation_area_layout)
+
+    def _refresh_operation_area_layout(self) -> bool:
+        if not self._initial_panes_applied or self._operation_user_interaction:
+            return False
+        self._apply_operation_area_layout()
+        return False
 
     def _build_ui(self) -> None:
         self.add_css_class("gprename-window")
@@ -808,6 +879,7 @@ class GPRenameWindow(Gtk.ApplicationWindow):
         main_paned.set_end_child(lower)
         self.operation_area = lower
         self.main_paned.connect("notify::height", self._on_operation_pane_height_changed)
+        self.main_paned.connect("notify::width", self._on_operation_pane_width_changed)
         divider_gesture = Gtk.GestureClick.new()
         divider_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         divider_gesture.connect("pressed", self._on_operation_pane_pointer_pressed)

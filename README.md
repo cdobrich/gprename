@@ -158,3 +158,13 @@ Run the following:
 ## Source Preservation
 
 The original project's translation `.po` files, license, icon, and historical documentation can be retained alongside this source tree. The GTK 4 rewrite uses gettext where a compiled `gprename` catalog is available and otherwise falls back cleanly to English.
+
+### Adaptive operation panel sizing
+
+The Operations area is sized from GTK 4's measured natural height at startup.
+This measurement includes the active desktop theme, font metrics, button sizes,
+and width-dependent wrapping, rather than assuming a fixed percentage of the
+main window. The measured height is enforced as the lower pane's minimum, so
+manual divider movement cannot hide operation controls. A larger user-selected
+height remains preferred across window resizes and subsequent launches. The
+measurement is refreshed when the available window width changes.

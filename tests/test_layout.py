@@ -13,6 +13,9 @@ def _layout_namespace():
         "initial_pane_positions",
         "normalize_operation_height_percent",
         "operation_pane_position",
+        "operation_area_required_height",
+        "operation_area_target_height",
+        "operation_area_pane_position",
     }
     nodes = [
         node
@@ -66,10 +69,35 @@ def test_initial_pane_positions_scale_with_window_size():
     assert vertical == 845
 
 
-def test_operation_area_never_falls_below_minimum_percentage():
+def test_saved_user_preference_is_not_clamped_to_a_fixed_percentage():
     ns = _layout_namespace()
-    assert ns["normalize_operation_height_percent"](5) == 15.5
-    assert ns["operation_pane_position"](1000, 5) == 845
+    assert ns["normalize_operation_height_percent"](5) == 5.0
+    assert ns["operation_pane_position"](1000, 5) == 950
+
+
+def test_operation_area_required_height_uses_gtk_natural_measurement():
+    ns = _layout_namespace()
+    required = ns["operation_area_required_height"]
+    assert required(120, 246) == 246
+    assert required(260, 246) == 260
+    assert required(0, 0) == 1
+    assert required("invalid", 246) == 246
+
+
+def test_initial_operation_area_uses_natural_height_not_window_percentage():
+    ns = _layout_namespace()
+    target = ns["operation_area_target_height"]
+    assert target(900, 246) == 246
+    assert target(1400, 310) == 310
+    assert ns["operation_area_pane_position"](900, 246) == 654
+
+
+def test_user_preferred_operation_area_size_is_preserved_but_natural_height_wins():
+    ns = _layout_namespace()
+    target = ns["operation_area_target_height"]
+    assert target(1000, 240, 30) == 300
+    assert target(700, 300, 20) == 300
+    assert target(1200, 240, 30) == 360
 
 
 def test_user_selected_larger_operation_area_is_preserved():
@@ -89,7 +117,8 @@ def test_operation_area_minimum_tracks_window_height_and_user_ratio_persists():
     source = SOURCE.read_text(encoding="utf-8")
     assert '"operation_height_percent": INITIAL_OPERATION_HEIGHT_PERCENT' in source
     assert 'self.main_paned.connect("notify::height", self._on_operation_pane_height_changed)' in source
-    assert 'self.operation_area.set_size_request(' in source
+    assert 'self.main_paned.connect("notify::width", self._on_operation_pane_width_changed)' in source
+    assert 'self.operation_area.set_size_request(-1, required_height)' in source
     assert 'self._operation_height_percent,' in source
     assert 'self.state.settings["operation_height_percent"] = self._operation_height_percent' in source
 
@@ -140,7 +169,7 @@ def test_startup_pane_notifications_cannot_overwrite_saved_user_ratio():
     finish = source.split(
         "    def _finish_initial_pane_positions", 1
     )[1].split("    def _on_operation_pane_pointer_pressed", 1)[0]
-    assert finish.index("self._set_operation_position(operation_position)") < finish.index(
+    assert finish.index("self._apply_operation_area_layout(apply_tree_position=True)") < finish.index(
         "self._initial_panes_applied = True"
     )
 
@@ -157,8 +186,16 @@ def test_initial_pane_sizing_waits_for_mapped_window_and_second_allocation():
     )[1].split("    def _finish_initial_pane_positions", 1)[0]
     assert "if not self.get_mapped()" in apply
     assert "GLib.idle_add(self._finish_initial_pane_positions)" in apply
-    assert "set_shrink_end_child(True)" in apply
-    assert "set_shrink_start_child(True)" in apply
+    preferred = source.split(
+        "    def _preferred_operation_area_height", 1
+    )[1].split("    def _apply_operation_area_layout", 1)[0]
+    assert "self.operation_area.measure(" in source
+    measure = source.split(
+        "    def _measure_operation_area_required_height", 1
+    )[1].split("    def _preferred_operation_area_height", 1)[0]
+    assert "self.operation_area.set_size_request(-1, -1)" in measure
+    assert "set_shrink_end_child(False)" in preferred
+    assert "set_shrink_start_child(True)" in preferred
 
 
 def test_only_pointer_interaction_with_divider_persists_operation_ratio():
@@ -176,11 +213,37 @@ def test_only_pointer_interaction_with_divider_persists_operation_ratio():
     assert 'self.state.settings["operation_height_percent"] = self._operation_height_percent' in handler
 
 
-def test_initial_and_resized_operation_area_has_minimum_height_request():
+def test_initial_and_resized_operation_area_uses_measured_height_and_custom_preference():
     source = SOURCE.read_text(encoding="utf-8")
-    assert "round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)" in source
-    assert "self._operation_height_percent)" in source
+    assert "operation_area_target_height(" in source
+    assert "self._operation_height_percent" in source
+    assert "operation_area_pane_position(height, target_height)" in source
+    assert "round(height * INITIAL_OPERATION_HEIGHT_PERCENT / 100.0)" not in source
 
+
+def test_operation_area_remeasures_after_width_changes():
+    source = SOURCE.read_text(encoding="utf-8")
+    handler = source.split(
+        "    def _on_operation_pane_width_changed", 1
+    )[1].split("    def _refresh_operation_area_layout", 1)[0]
+    assert "GLib.idle_add(self._refresh_operation_area_layout)" in handler
+    assert "self._operation_user_interaction" in handler
+    refresh = source.split(
+        "    def _refresh_operation_area_layout", 1
+    )[1].split("    def _build_ui", 1)[0]
+    assert "self._apply_operation_area_layout()" in refresh
+
+
+
+def test_startup_layout_measures_operation_controls_instead_of_using_fixed_percent():
+    source = SOURCE.read_text(encoding="utf-8")
+    startup = source.split(
+        "    def _apply_initial_pane_positions", 1
+    )[1].split("    def _on_operation_pane_pointer_pressed", 1)[0]
+    assert "_measure_operation_area_required_height" in source
+    assert "_apply_operation_area_layout(apply_tree_position=True)" in startup
+    assert "INITIAL_OPERATION_HEIGHT_PERCENT" not in startup
+    assert "_finish_initial_pane_positions" in startup
 
 def test_help_windows_start_large_and_text_area_expands():
     source = SOURCE.read_text(encoding="utf-8")
