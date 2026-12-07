@@ -10,6 +10,8 @@
 
 This source tree is a complete rewrite of the supplied GPRename (version 2023-04-29) program for modern Linux.
 
+<img width="2493" height="1280" alt="Screenshot_20261207_022929" src="https://github.com/user-attachments/assets/38fa2127-7cf4-47a7-b5fc-50b55d31eafd" />
+
 ---
 
 GPRename is a complete batch renamer for files and directories.
